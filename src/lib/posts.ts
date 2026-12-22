@@ -128,7 +128,7 @@ const seedPages: PageContentInput[] = [
   }
 ];
 
-const publicDbTimeoutMs = Number(process.env.PUBLIC_DB_TIMEOUT_MS || 1200);
+const publicDbTimeoutMs = Number(process.env.PUBLIC_DB_TIMEOUT_MS || 8000);
 
 function usePostgres() {
   return Boolean(process.env.DATABASE_URL);
@@ -678,7 +678,7 @@ export async function getArchives(category?: string | null) {
 
 const getCachedPublishedPosts = unstable_cache(
   async () => getPublishedPosts(),
-  ["public-published-posts", clearLaunchPostsMigrationId],
+  ["public-published-posts", firstNotesMigrationId],
   {
     revalidate: 300,
     tags: ["public-posts"]
