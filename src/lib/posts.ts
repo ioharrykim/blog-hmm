@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import type { NeonQueryFunction } from "@neondatabase/serverless";
 import { unstable_cache } from "next/cache";
 import { readingMinutes } from "@/lib/date";
+import { firstNotes } from "@/lib/first-notes";
 import { slugify } from "@/lib/slug";
 
 export type PostStatus = "draft" | "published";
@@ -105,6 +106,7 @@ let pg: PostgresClient | null = null;
 let pgInitialized = false;
 
 const clearLaunchPostsMigrationId = "2026-04-30-clear-launch-posts";
+const firstNotesMigrationId = "2026-12-22-first-notes";
 
 const seedPosts: PostInput[] = [];
 
@@ -188,6 +190,7 @@ async function getSqliteDb() {
     `);
     clearLaunchPostsOnceSqlite(sqliteDb);
     await seedSqliteIfEmpty(sqliteDb);
+    await addFirstNotesOnceSqlite(sqliteDb);
     await seedSqlitePagesIfEmpty(sqliteDb);
   }
 
@@ -245,6 +248,7 @@ async function getPostgres() {
       `;
       await clearLaunchPostsOncePostgres(pg);
       await seedPostgresIfEmpty(pg);
+      await addFirstNotesOncePostgres(pg);
       await seedPostgresPagesIfEmpty(pg);
       pgInitialized = true;
     } catch (error) {
@@ -276,6 +280,58 @@ async function clearLaunchPostsOncePostgres(sql: PostgresClient) {
 
   await sql`DELETE FROM posts`;
   await sql`INSERT INTO app_migrations (id, applied_at) VALUES (${clearLaunchPostsMigrationId}, ${new Date().toISOString()})`;
+}
+
+// 이미 있는 글은 건드리지 않고, 기록이 남은 뒤에는 삭제한 글도 다시 넣지 않는다.
+async function addFirstNotesOnceSqlite(database: SqliteDatabase) {
+  const applied = database
+    .prepare("SELECT id FROM app_migrations WHERE id = ? LIMIT 1")
+    .get(firstNotesMigrationId);
+  if (applied) return;
+
+  const now = new Date().toISOString();
+  for (const note of firstNotes) {
+    database
+      .prepare(
+        `INSERT INTO posts (
+          id, title, slug, excerpt, body, tags, status,
+          created_at, updated_at, published_at, seo_title, seo_description, og_image
+        ) VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, '/og-default.svg')
+        ON CONFLICT DO NOTHING`
+      )
+      .run(
+        note.id, note.title, note.slug, note.excerpt, note.body, JSON.stringify(note.tags),
+        now, now, note.publishedAt, note.title, note.seoDescription
+      );
+  }
+  database
+    .prepare("INSERT INTO app_migrations (id, applied_at) VALUES (?, ?) ON CONFLICT DO NOTHING")
+    .run(firstNotesMigrationId, now);
+}
+
+async function addFirstNotesOncePostgres(sql: PostgresClient) {
+  const [applied] = (await sql`SELECT id FROM app_migrations WHERE id = ${firstNotesMigrationId} LIMIT 1`) as {
+    id: string;
+  }[];
+  if (applied) return;
+
+  const now = new Date().toISOString();
+  await sql.transaction([
+    ...firstNotes.map(
+      (note) => sql`
+        INSERT INTO posts (
+          id, title, slug, excerpt, body, tags, status,
+          created_at, updated_at, published_at, seo_title, seo_description, og_image
+        ) VALUES (
+          ${note.id}, ${note.title}, ${note.slug}, ${note.excerpt}, ${note.body},
+          ${JSON.stringify(note.tags)}, 'published', ${now}, ${now},
+          ${note.publishedAt}, ${note.title}, ${note.seoDescription}, '/og-default.svg'
+        )
+        ON CONFLICT DO NOTHING
+      `
+    ),
+    sql`INSERT INTO app_migrations (id, applied_at) VALUES (${firstNotesMigrationId}, ${now}) ON CONFLICT DO NOTHING`
+  ]);
 }
 
 async function seedSqliteIfEmpty(database: SqliteDatabase) {
