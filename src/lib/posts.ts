@@ -7,6 +7,7 @@ import type { NeonQueryFunction } from "@neondatabase/serverless";
 import { unstable_cache } from "next/cache";
 import { readingMinutes } from "@/lib/date";
 import { firstNotes } from "@/lib/first-notes";
+import { noteCorrections } from "@/lib/note-corrections";
 import { slugify } from "@/lib/slug";
 
 export type PostStatus = "draft" | "published";
@@ -107,6 +108,7 @@ let pgInitialized = false;
 
 const clearLaunchPostsMigrationId = "2026-04-30-clear-launch-posts";
 const firstNotesMigrationId = "2026-12-22-first-notes";
+const noteCorrectionsMigrationId = "2026-12-30-confirmed-rates";
 
 const seedPosts: PostInput[] = [];
 
@@ -191,6 +193,7 @@ async function getSqliteDb() {
     clearLaunchPostsOnceSqlite(sqliteDb);
     await seedSqliteIfEmpty(sqliteDb);
     await addFirstNotesOnceSqlite(sqliteDb);
+    correctNotesOnceSqlite(sqliteDb);
     await seedSqlitePagesIfEmpty(sqliteDb);
   }
 
@@ -249,6 +252,7 @@ async function getPostgres() {
       await clearLaunchPostsOncePostgres(pg);
       await seedPostgresIfEmpty(pg);
       await addFirstNotesOncePostgres(pg);
+      await correctNotesOncePostgres(pg);
       await seedPostgresPagesIfEmpty(pg);
       pgInitialized = true;
     } catch (error) {
@@ -280,6 +284,41 @@ async function clearLaunchPostsOncePostgres(sql: PostgresClient) {
 
   await sql`DELETE FROM posts`;
   await sql`INSERT INTO app_migrations (id, applied_at) VALUES (${clearLaunchPostsMigrationId}, ${new Date().toISOString()})`;
+}
+
+function correctNotesOnceSqlite(database: SqliteDatabase) {
+  const applied = database
+    .prepare("SELECT id FROM app_migrations WHERE id = ? LIMIT 1")
+    .get(noteCorrectionsMigrationId);
+  if (applied) return;
+
+  const now = new Date().toISOString();
+  for (const { id, from, to } of noteCorrections) {
+    database
+      .prepare("UPDATE posts SET body = replace(body, ?, ?), updated_at = ? WHERE id = ? AND instr(body, ?) > 0")
+      .run(from, to, now, id, from);
+  }
+  database
+    .prepare("INSERT INTO app_migrations (id, applied_at) VALUES (?, ?) ON CONFLICT DO NOTHING")
+    .run(noteCorrectionsMigrationId, now);
+}
+
+async function correctNotesOncePostgres(sql: PostgresClient) {
+  const [applied] = (await sql`SELECT id FROM app_migrations WHERE id = ${noteCorrectionsMigrationId} LIMIT 1`) as {
+    id: string;
+  }[];
+  if (applied) return;
+
+  const now = new Date().toISOString();
+  await sql.transaction([
+    ...noteCorrections.map(
+      ({ id, from, to }) => sql`
+        UPDATE posts SET body = replace(body, ${from}::text, ${to}::text), updated_at = ${now}
+        WHERE id = ${id} AND strpos(body, ${from}::text) > 0
+      `
+    ),
+    sql`INSERT INTO app_migrations (id, applied_at) VALUES (${noteCorrectionsMigrationId}, ${now}) ON CONFLICT DO NOTHING`
+  ]);
 }
 
 // 이미 있는 글은 건드리지 않고, 기록이 남은 뒤에는 삭제한 글도 다시 넣지 않는다.
@@ -678,7 +717,7 @@ export async function getArchives(category?: string | null) {
 
 const getCachedPublishedPosts = unstable_cache(
   async () => getPublishedPosts(),
-  ["public-published-posts", firstNotesMigrationId],
+  ["public-published-posts", noteCorrectionsMigrationId],
   {
     revalidate: 300,
     tags: ["public-posts"]
